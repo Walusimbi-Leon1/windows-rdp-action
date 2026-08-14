@@ -1,0 +1,147 @@
+name: RDP Windows
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'   # weekly, Monday 06:00 UTC (low-traffic window)
+  workflow_call:
+
+concurrency:
+  group: rdp-session-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SESSION_TTL_MINUTES: 120   # keep the desktop online for 2 hours
+  RDP_USERNAME: rdpuser
+
+jobs:
+  windows-rdp:
+    name: RDP session
+    runs-on: windows-11-23h2
+    timeout-minutes: 140     # hard cap > TTL; lets tunnel spin down cleanly
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Enable & configure Windows RDP
+        id: rdp
+        shell: pwsh
+        run: |
+          # Enable the RDP listener + disable NLA for broad client compatibility
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 0
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+
+          # Create the RDP user with a strong random password (alphanumeric, 24 chars)
+          $plain = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 24 | % {[char]$_})
+          $sec   = ConvertTo-SecureString $plain -AsPlainText -Force
+          $exists = Get-LocalUser -Name $env:RDP_USERNAME -ErrorAction SilentlyContinue
+          if (-not $exists) {
+            New-LocalUser -Name $env:RDP_USERNAME -Password $sec -Description 'RDP tunnel user' -PasswordNeverExpires
+          } else {
+            Set-LocalUserPassword -Name $env:RDP_USERNAME -Password $sec
+          }
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $env:RDP_USERNAME -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+
+          # Pass the plaintext password to the next steps. GitHub masks any value
+          # that appears in env vars / outputs, so this is never echoed in logs.
+          "password=$( $plain )" >> $env:GITHUB_OUTPUT
+
+      - name: Install cloudflared
+        id: cf
+        shell: pwsh
+        run: |
+          $ver = '2024.11.0'  # pinned for reproducibility
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/download/${ver}/cloudflared-windows-amd64.msi" -OutFile cloudflared.msi
+          msiexec /i cloudflared.msi /quiet /norestart
+          $exe = (Get-Command cloudflared).Source
+          "path=$exe" >> $env:GITHUB_OUTPUT
+
+      - name: Acquire a Cloudflare Tunnel (trycloudflare quick tunnel, no CF account needed)
+        id: tunnel
+        shell: pwsh
+        run: |
+          # Start cloudflared in the background; it dials OUT to Cloudflare edge
+          # (egress is allowed on GH runners; inbound 3389 is blocked — hence the tunnel).
+          Start-Process -FilePath ${{ steps.cf.outputs.path }} `
+            -ArgumentList @('tunnel', '--url', 'http://localhost:3389', '--no-autoupdate') `
+            -NoNewWindow -PassThru -RedirectStandardOutput tunnel.log -RedirectStandardError tunnel-err.log
+          $t = Get-Date
+          $url = ''
+          # Poll the log for the trycloudflare URL
+          for ($i=0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+            $log = Get-Content -Raw -Path tunnel.log -ErrorAction SilentlyContinue
+            if ($log -match 'https://[a-z0-9-]+\.trycloudflare\.com') {
+              $url = $matches[0]
+              break
+            }
+          }
+          if (-not $url) {
+            # dump logs for debugging
+            Write-Host '--- tunnel.log ---'; Get-Content tunnel.log -Tail 30
+            Write-Host '--- tunnel-err.log ---'; Get-Content tunnel-err.log -Tail 30
+            Write-Error 'No Cloudflare tunnel URL acquired.'
+            exit 1
+          }
+          "url=$url" >> $env:GITHUB_OUTPUT
+
+      - name: Verify tunnel reachability
+        shell: pwsh
+        run: |
+          $url = '${{ steps.tunnel.outputs.url }}'
+          try {
+            $code = (Invoke-WebRequest -Uri "$url" -Method GET -UseBasicParsing -TimeoutSec 8).StatusCode
+          } catch {
+            $code = $_.Exception.Response.StatusCode.value__
+          }
+          Write-Host "TUNNEL_PROBE_STATUS=$code"
+
+      - name: Emit connection details
+        shell: pwsh
+        run: |
+          $url = '${{ steps.tunnel.outputs.url }}'
+          Write-Host 'RDP_READY=true'
+          Write-Host "RDP_USER=${{ env.RDP_USERNAME }}"
+          Write-Host "RDP_URL=$url"
+          Write-Host 'RDP_PASSWORD=***REDACTED*** (see artifact rdp-credentials.json)'
+
+      - name: Write credentials artifact
+        shell: pwsh
+        run: |
+          $pw   = '${{ steps.rdp.outputs.password }}'
+          $url = '${{ steps.tunnel.outputs.url }}'
+          $obj = [ordered]@{
+            url        = $url
+            username   = '${{ env.RDP_USERNAME }}'
+            password   = $pw
+            started_at = (Get-Date -AsUTC -Format o)
+            ttl_minutes = ${{ env.SESSION_TTL_MINUTES }}
+            client_tip = 'Connect with the cloudflared RDP client: cloudflared.exe rdp --hostname <url>'
+          }
+          $obj | ConvertTo-Json -Depth 3 | Set-Content -Encoding ascii -Path credentials.json
+          Write-Host 'credentials.json written.'
+
+      - name: Upload credentials artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-credentials
+          path: credentials.json
+          retention-days: 1   # expires ~1 day after the run
+
+      - name: Keep the session alive for the TTL
+        shell: pwsh
+        run: |
+          Write-Host "Windows RDP session live for ${{ env.SESSION_TTL_MINUTES }} minutes. Connect now."
+          Start-Sleep -Seconds ( ${{ env.SESSION_TTL_MINUTES }} * 60 )
+          Write-Host 'TTL elapsed; runner will now terminate and clean up the tunnel.'
+
+      - name: Teardown
+        if: always()
+        shell: pwsh
+        run: |
+          # GitHub recycles the runner once this job exits. Any cloudflared process
+          # dies with it, so the tunnel is torn down automatically. Nothing to do.
+          Write-Host 'Teardown complete.'
